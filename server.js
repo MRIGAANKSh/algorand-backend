@@ -1,11 +1,25 @@
 const express = require("express");
 const cors = require("cors");
+const algosdk = require("algosdk");
 
 const supabase = require("./supabase");
 const { generateHash } = require("./utils");
 const { createTransaction } = require("./algorand");
 
 const app = express();
+
+// 🔥 ALGOD + INDEXER
+const algodClient = new algosdk.Algodv2(
+  "",
+  "https://testnet-api.algonode.cloud",
+  ""
+);
+
+const indexerClient = new algosdk.Indexer(
+  "",
+  "https://testnet-idx.algonode.cloud",
+  ""
+);
 
 // ===================== MIDDLEWARE =====================
 app.use(cors({
@@ -21,7 +35,7 @@ app.post("/report", async (req, res) => {
   try {
     const report = req.body;
 
-    // ================= VALIDATION =================
+    // 🔹 VALIDATION
     if (!report || Object.keys(report).length === 0) {
       return res.status(400).json({
         success: false,
@@ -38,13 +52,13 @@ app.post("/report", async (req, res) => {
 
     console.log("📩 Incoming report:", report);
 
-    // ================= INSERT ISSUE =================
+    // 🔹 INSERT ISSUE
     const { data, error } = await supabase
       .from("issues")
       .insert([
         {
           ...report,
-          status: "pending" // MUST match DB constraint
+          status: "pending"
         }
       ])
       .select();
@@ -66,9 +80,8 @@ app.post("/report", async (req, res) => {
       });
     }
 
-    // ================= HASH GENERATION (SAFE) =================
+    // 🔹 HASH GENERATION
     let hash = null;
-
     try {
       hash = generateHash({
         id: savedIssue.id,
@@ -81,23 +94,23 @@ app.post("/report", async (req, res) => {
       console.error("❌ Hash generation error:", e);
     }
 
-    // ================= BLOCKCHAIN TX =================
+    // 🔥 BLOCKCHAIN TX (WITH CONFIRMATION)
     let txId = null;
     let blockchainStatus = "failed";
 
     if (hash) {
       try {
-        txId = await createTransaction(hash);
-        blockchainStatus = "success";
+        txId = await createTransaction(hash); // already waits for confirmation
+        blockchainStatus = txId ? "success" : "failed";
       } catch (txError) {
         console.error("❌ Algorand Error:", txError);
       }
     }
 
-    // ================= SAFE STATUS =================
+    // 🔹 FINAL STATUS
     const finalStatus = txId ? "submitted" : "pending";
 
-    // ================= UPDATE ISSUE (SAFE) =================
+    // 🔹 UPDATE DB
     const { data: updatedData, error: updateError } = await supabase
       .from("issues")
       .update({
@@ -112,7 +125,6 @@ app.post("/report", async (req, res) => {
     if (updateError) {
       console.error("❌ Update Error:", updateError);
 
-      // IMPORTANT: still return success because insert worked
       return res.status(200).json({
         success: true,
         warning: "Inserted but update failed",
@@ -122,7 +134,6 @@ app.post("/report", async (req, res) => {
       });
     }
 
-    // ================= RESPONSE =================
     return res.status(200).json({
       success: true,
       report: updatedData?.[0] || savedIssue,
@@ -142,7 +153,90 @@ app.post("/report", async (req, res) => {
   }
 });
 
+// ===================== VERIFY API =====================
+app.get("/verify/:id", async (req, res) => {
+  try {
+    const id = req.params.id;
+
+    // 🔹 FETCH FROM DB
+    const { data, error } = await supabase
+      .from("issues")
+      .select("*")
+      .eq("id", id)
+      .single();
+
+    if (error || !data) {
+      return res.status(404).json({
+        success: false,
+        message: "Report not found"
+      });
+    }
+
+    if (!data.transaction_id) {
+      return res.json({
+        success: true,
+        verified: false,
+        message: "No transaction found"
+      });
+    }
+
+    // 🔹 RECREATE HASH
+    const newHash = generateHash({
+      id: data.id,
+      user_id: data.user_id,
+      category: data.category,
+      description: data.description,
+      created_at: data.created_at
+    });
+
+    // 🔥 FETCH FROM BLOCKCHAIN (INDEXER)
+    const result = await indexerClient
+      .lookupTransactionByID(data.transaction_id)
+      .do();
+
+    const txn = result.transaction;
+
+    if (!txn || !txn.note) {
+      return res.status(400).json({
+        success: false,
+        message: "Blockchain data not found"
+      });
+    }
+
+    // 🔹 DECODE NOTE
+    const decodedNote = Buffer.from(txn.note, "base64").toString();
+
+    let blockchainHash;
+
+    try {
+      const parsed = JSON.parse(decodedNote);
+      blockchainHash = parsed.hash;
+    } catch {
+      blockchainHash = decodedNote;
+    }
+
+    // 🔥 COMPARE
+    const isValid = newHash === blockchainHash;
+
+    return res.json({
+      success: true,
+      verified: isValid,
+      dbHash: newHash,
+      blockchainHash: blockchainHash,
+      transactionId: data.transaction_id
+    });
+
+  } catch (err) {
+    console.error("❌ Verify Error:", err);
+
+    res.status(500).json({
+      success: false,
+      message: err.message
+    });
+  }
+});
+
 // ===================== SERVER START =====================
-app.listen(3000, "0.0.0.0", () => {
-  console.log("🚀 Server running on http://0.0.0.0:3000");
+app.listen(4000, "0.0.0.0", () => {
+  console.log("🚀 Server running on http://0.0.0.0:4000");
 });
